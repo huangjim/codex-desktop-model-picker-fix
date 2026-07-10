@@ -1,18 +1,51 @@
-# Codex Desktop 模型选择器修复工具
+# Codex Desktop 模型选择器诊断工具
 
-> 非官方 macOS 修复工具，用于处理 Codex Desktop 中“自定义 provider 的模型实际可用，但模型选择器不显示该模型或显示为‘自定义’”的问题。
+> [!WARNING]
+> **当前脚本不是持久修复方案。** 已确认 Codex Desktop 启动时会重新同步 Statsig，并在运行期间大约每 10 分钟刷新一次。修改 `evaluations.time` 或使用 `--freeze-days 30`，不能阻止服务端配置重新覆盖本地缓存。模型可能在脚本执行后短暂出现，但重启 Codex 后仍会再次消失。
 
-## 解决什么问题
+> 非官方 macOS 实验性工具，用于诊断 Codex Desktop 中“自定义 provider 的模型实际可用，但模型选择器不显示该模型或显示为‘自定义’”的问题。
 
-在部分 Codex Desktop 环境中，可能同时出现以下情况：
+## 当前结论（2026-07-10）
 
-- `~/.codex/config.toml` 已配置自定义 provider 和目标模型；
-- provider 的 `/v1/models` 能返回目标模型；
-- 目标模型能够完成真实请求；
-- Codex app-server 的 `model/list` 返回正确的 `model`、`displayName`，并且 `hidden=false`；
-- 但 Desktop 模型选择器不显示该模型，或者只显示为“自定义”。
+经过实际验证，目前可以确认：
 
-原因通常是 Desktop 缓存的 Statsig 动态配置仍启用了模型白名单过滤，而 `available_models` 没有包含目标模型。
+- 自定义 provider 的 `/v1/models` 能返回目标模型；
+- 目标模型可以完成真实请求；
+- Codex app-server 的 `model/list(includeHidden=true)` 能返回正确的 `model`、`displayName`，并且 `hidden=false`；
+- Codex Desktop 前端直接读取 Statsig 动态配置 `107580212`，并使用其中的 `available_models`、`use_hidden_models` 和 `default_model` 过滤模型选择器；
+- 当 `use_hidden_models=true` 且 `available_models` 不包含目标模型时，模型不会在选择器中正常显示；
+- 本地 LevelDB 修改可以写入成功，但 Codex 重启后，活跃的 `statsig.cached.evaluations.*` 记录会被重新同步；
+- 实测重启后 `fullUserHash` 会变化，缓存的 `receivedAt` 会刷新，来源可显示为 `NetworkNotModified`；
+- 因此，`--freeze-days 30` 并不代表 30 天内稳定有效，`evaluations.time` 也不能阻止这次覆盖。
+
+结论：**这是 Codex Desktop 前端的 Statsig 模型白名单过滤问题，不是 provider 无法调用模型，也不是只修改 `models_cache.json` 就能解决的问题。**
+
+## 这个仓库现在适合做什么
+
+当前脚本适合：
+
+- 验证 Statsig 本地缓存结构；
+- 验证 Chromium Local Storage 的编码和 LevelDB 写入流程；
+- 研究模型为什么短暂出现、重启后又消失；
+- 在完整备份和明确风险的前提下进行一次性实验。
+
+当前脚本不适合：
+
+- 作为普通用户可长期依赖的修复方案；
+- 承诺跨 Codex 重启持续生效；
+- 承诺 `freeze-days` 到期前模型不会消失；
+- 在 Codex 运行期间反复写 LevelDB。
+
+如果你的目标只是稳定使用最新模型，建议等待 OpenAI 修正服务端 Statsig 配置，或等待 Codex Desktop 调整自定义 provider 的前端过滤逻辑。
+
+## 为什么模型实际可用，但界面不显示
+
+Codex Desktop 中可以理解为存在两层模型信息：
+
+1. provider 和 app-server 提供的实际模型能力；
+2. Desktop 前端通过 Statsig 动态配置得到的显示白名单。
+
+第一层决定“模型能不能调用”，第二层决定“模型是否出现在选择器中”。当第一层已经包含目标模型，但第二层白名单没有该模型时，就会出现模型实际可用、界面却不显示或只显示“自定义”的情况。
 
 ## 脚本会修改什么
 
@@ -21,7 +54,9 @@
 - 将目标模型加入 `dynamic_configs["107580212"].value.available_models`；
 - 将 `use_hidden_models` 设置为 `false`；
 - 保持 `default_model` 原值不变；
-- 默认将 `evaluations.time` 设置到未来 30 天，避免下次 Statsig 初始化立即覆盖修改。
+- 可选地修改 `evaluations.time`。
+
+需要特别注意：修改 `evaluations.time` 可能暂时影响同一缓存身份的其他 Statsig 配置更新，但**不能阻止 Codex 启动或定时刷新时覆盖本地修改**。
 
 脚本不会修改：
 
@@ -29,17 +64,20 @@
 - `models_cache.json`；
 - provider 配置；
 - API Key；
-- 模型服务本身。
+- 模型服务本身；
+- 系统网络规则。
 
-## 重要风险提示
+## 安全边界
 
-- 这是非官方临时修复方案，不是 OpenAI 官方工具。
-- 仅适用于 macOS Codex Desktop。
-- 必须在 Codex 完全退出、LevelDB `LOCK` 没有被任何进程占用时执行。
-- 修改前脚本会完整备份 LevelDB，并在写入后重新打开数据库验证。
-- 默认冻结 Statsig 缓存 30 天；在此期间，同一缓存身份的其他 Statsig 动态配置也可能暂时无法更新。
-- 30 天后、Codex 更新后、Local Storage 被重建或 Statsig 身份变化后，问题可能再次出现。
-- 请先确认 provider 和 app-server 本身确实支持目标模型；如果模型在 `model/list(includeHidden=true)` 中不存在，运行本脚本也无法解决。
+- 仅适用于 macOS Codex Desktop；
+- 必须先使用 `Command + Q` 完全退出 Codex；
+- 必须确认 LevelDB 的 `LOCK` 没有被任何进程占用；
+- 修改前必须完整备份 LevelDB 目录；
+- 使用 Codex App 随附的 `classic-level` 读写数据库；
+- 写入后关闭并重新打开数据库验证；
+- 不修改 `app.asar`，避免影响签名和自动更新；
+- 不使用 `launchctl submit` 执行一次性修复；
+- 不在 Codex 运行期间写 LevelDB。
 
 ## 环境要求
 
@@ -49,7 +87,7 @@
 - `~/.codex/config.toml` 中存在顶层 `model`，或者执行时使用 `--model` 指定；
 - 当前 Codex 安装中能够找到随附的 `classic-level`。
 
-## 使用方法
+## 实验性使用方法
 
 ### 1. 下载脚本
 
@@ -79,39 +117,22 @@ SELF-TEST PASS
 lsof "$HOME/Library/Application Support/Codex/Default/Local Storage/leveldb/LOCK"
 ```
 
-该命令必须没有任何输出。如果仍然显示 Codex、ChatGPT 或其他进程，请不要执行修复。
+该命令必须没有任何输出。如果仍然显示 Codex、ChatGPT 或其他进程，请不要执行。
 
-### 5. 执行修复
+### 5. 执行一次性实验
 
-```bash
-node fix_codex_desktop_model_picker.mjs --yes --launch
-```
-
-脚本默认读取 `~/.codex/config.toml` 中的顶层 `model`，验证完成后会重新启动 Codex Desktop。
-
-也可以明确指定模型：
+为避免误以为未来时间戳可以提供持久修复，建议实验时明确使用 `--no-freeze`：
 
 ```bash
 node fix_codex_desktop_model_picker.mjs \
   --model gpt-5.6-sol \
-  --freeze-days 30 \
-  --yes \
-  --launch
+  --no-freeze \
+  --yes
 ```
 
-## 常用选项
+执行成功只代表本地缓存已正确写入并通过重新打开数据库验证，**不代表 Codex 启动后仍会保留该配置**。
 
-```text
---model <id>             指定目标模型
---freeze-days <days>     设置缓存冻结天数，默认 30
---no-freeze              不更新时间戳，修改可能立即被 Statsig 覆盖
---launch                 验证成功后启动 Codex Desktop
---clear-evaluations      删除 Statsig evaluations 缓存
---db-path <path>         指定 LevelDB 路径，主要用于离线副本验证
---classic-level-path <p> 手动指定 classic-level 路径
---self-test              在临时 LevelDB 上执行无损自检
---help                   显示完整帮助
-```
+脚本目前仍保留 `--freeze-days` 选项，用于研究缓存时间字段；不要把它理解为有效期或持久修复保证。
 
 ## 备份与回滚
 
@@ -121,16 +142,16 @@ node fix_codex_desktop_model_picker.mjs \
 leveldb.backup-20260710T060402Z
 ```
 
-修复完成后，终端会打印两种回滚方式：
+回滚前必须完全退出 Codex，并确认 `LOCK` 未被占用。可选择：
 
-1. 完全退出 Codex 后恢复完整备份；
-2. 删除所有 `statsig.cached.evaluations.*` 缓存，让 Desktop 重新拉取配置：
+1. 删除当前 LevelDB 目录后，将备份目录恢复为原来的 `leveldb`；
+2. 删除 Statsig evaluations 缓存，让 Desktop 重新拉取服务端配置：
 
 ```bash
 node fix_codex_desktop_model_picker.mjs --clear-evaluations --yes
 ```
 
-删除缓存前同样会自动创建完整备份。
+删除缓存前脚本同样会创建完整备份。
 
 ## 工作原理
 
@@ -145,28 +166,22 @@ Chromium Local Storage 的 LevelDB value 使用一个字节标记字符串编码
 2. 完整备份数据库目录；
 3. 使用 Codex 当前版本随附的 `classic-level` 打开数据库；
 4. 找到全部 `statsig.cached.evaluations.*` 记录；
-5. 解码外层 JSON，再解析 `outer.data` 中的 Statsig evaluations；
-6. 修改配置 `107580212` 中的模型过滤字段；
+5. 解码外层 JSON，再解析 `outer.data`；
+6. 修改动态配置 `107580212` 的模型过滤字段；
 7. 使用 LevelDB batch 批量写入；
-8. 关闭并重新打开数据库验证结果；
-9. 可选地重新启动 Codex Desktop。
+8. 关闭并重新打开数据库验证结果。
 
-## 为什么模型实际可用但界面不显示
+## 为什么没有提供网络阻断方案
 
-Codex Desktop 中存在两层模型信息：
+阻断 `https://ab.chatgpt.com/v1` 可能让本地缓存保持更久，但这是侵入性方案，会同时影响其他 Statsig 配置、实验和功能开关，也可能在未来版本中失效。本仓库目前不提供、不推荐普通用户使用这种方案。
 
-1. provider 和 app-server 提供的实际模型能力；
-2. Desktop 前端通过 Statsig 动态配置得到的显示白名单。
+## 长期解决方向
 
-当第一层已经包含目标模型、但第二层白名单没有该模型时，就会出现“模型能够调用，但模型选择器不显示”的情况。本工具修改的是第二层的本地缓存。
+更可靠的解决方式需要满足至少一个条件：
 
-## 限制
-
-- 不支持 Windows 或 Linux；
-- 不保证适用于未来所有 Codex Desktop 版本；
-- 如果 Statsig 配置 ID、数据库路径或缓存结构发生变化，脚本需要同步更新；
-- 如果 provider 本身无法调用模型，本工具无法解决；
-- Codex 更新或 Statsig 重新同步后可能需要再次执行。
+- OpenAI 下发的 Statsig 配置把目标模型加入 `available_models`；
+- Codex Desktop 不再用该白名单过滤自定义 provider 的模型；
+- Codex Desktop 为自定义 provider 提供独立、明确的模型展示配置。
 
 ## 安全说明
 
